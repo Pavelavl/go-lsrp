@@ -2,7 +2,6 @@ package lsrp
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,33 +13,30 @@ const (
 	MaxParamsLen = 1024
 	MaxDataLen   = 1048576
 	MagicLen     = 4
-	HeaderLen    = MagicLen + 1 + 4 // magic + status + data_len
+	HeaderLen    = MagicLen + 1 + 4
 )
 
-// Response represents the server's response.
 type Response struct {
 	Status  byte
 	Data    []byte
 	DataLen uint32
 }
 
-// Client represents an LSRP client.
 type Client struct {
-	host   string
-	port   int
+	addr   string
 	dialer *net.Dialer
 }
 
-// NewClient creates a new LSRP client.
 func NewClient(host string, port int) (*Client, error) {
 	return &Client{
-		host:   host,
-		port:   port,
-		dialer: &net.Dialer{Timeout: 5 * time.Second},
+		addr: fmt.Sprintf("%s:%d", host, port),
+		dialer: &net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: -1, // Отключаем TCP keep-alive
+		},
 	}, nil
 }
 
-// Send sends a request to the LSRP server and returns the response.
 func (c *Client) Send(params string) (*Response, error) {
 	paramsLen := len(params)
 	if paramsLen > MaxParamsLen {
@@ -48,59 +44,63 @@ func (c *Client) Send(params string) (*Response, error) {
 	}
 
 	// Connect
-	conn, err := c.dialer.Dial("tcp", net.JoinHostPort(c.host, fmt.Sprintf("%d", c.port)))
+	conn, err := c.dialer.Dial("tcp", c.addr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to %s:%d: %v", c.host, c.port, err)
+		return nil, fmt.Errorf("failed to connect: %v", err)
 	}
 	defer conn.Close()
 
-	// Prepare request
-	request := make([]byte, MagicLen+4+paramsLen)
-	copy(request[:MagicLen], Magic)
+	// Отключаем алгоритм Nagle для снижения latency
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		tcpConn.SetNoDelay(true)
+	}
+
+	// Prepare request (одна аллокация)
+	reqLen := MagicLen + 4 + paramsLen
+	request := make([]byte, reqLen)
+	copy(request, Magic)
 	binary.BigEndian.PutUint32(request[MagicLen:], uint32(paramsLen))
 	copy(request[MagicLen+4:], params)
 
-	// Send request
+	// Send request (одна операция)
 	if _, err := conn.Write(request); err != nil {
-		return nil, fmt.Errorf("failed to send request to %s:%d: %v", c.host, c.port, err)
+		return nil, fmt.Errorf("failed to send: %v", err)
 	}
 
-	// Read header
+	// Read header (одна операция)
 	header := make([]byte, HeaderLen)
 	if _, err := io.ReadFull(conn, header); err != nil {
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, fmt.Errorf("unexpected EOF while reading header from %s:%d: %v", c.host, c.port, err)
-		}
-		return nil, fmt.Errorf("failed to read header from %s:%d: %v", c.host, c.port, err)
+		return nil, fmt.Errorf("failed to read header: %v", err)
 	}
 
-	// Check magic
-	if string(header[:MagicLen]) != Magic {
-		return nil, fmt.Errorf("invalid magic in response from %s:%d", c.host, c.port)
+	// Check magic (быстрое сравнение байтов)
+	if header[0] != 'L' || header[1] != 'S' || header[2] != 'R' || header[3] != 'P' {
+		return nil, fmt.Errorf("invalid magic")
 	}
 
-	// Parse response header
-	response := &Response{
-		Status: header[MagicLen],
-	}
+	// Parse response
+	status := header[MagicLen]
 	dataLen := binary.BigEndian.Uint32(header[MagicLen+1:])
+
 	if dataLen > MaxDataLen {
-		return nil, fmt.Errorf("data length %d exceeds maximum %d from %s:%d", dataLen, MaxDataLen, c.host, c.port)
+		return nil, fmt.Errorf("data length %d exceeds maximum", dataLen)
 	}
 
-	// Read data
-	response.Data = make([]byte, dataLen)
-	response.DataLen = dataLen
+	// Read data (одна операция)
+	data := make([]byte, dataLen)
 	if dataLen > 0 {
-		if _, err := io.ReadFull(conn, response.Data); err != nil {
-			return nil, fmt.Errorf("failed to read data from %s:%d: %v", c.host, c.port, err)
+		if _, err := io.ReadFull(conn, data); err != nil {
+			return nil, fmt.Errorf("failed to read data: %v", err)
 		}
 	}
 
-	return response, nil
+	return &Response{
+		Status:  status,
+		Data:    data,
+		DataLen: dataLen,
+	}, nil
 }
 
-// Close is a no-op for compatibility, since there's no connection pool.
 func (c *Client) Close() error {
 	return nil
 }
